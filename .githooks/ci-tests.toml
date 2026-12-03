@@ -1,0 +1,8 @@
+# Kontroly repa blackdoor-dashboard: čte je .githooks/ci_gate.py při pre-push (na main z main na serveru, jinde
+# z pushovaného commitu; změna tohoto souboru platí na main až od dalšího pushe) a příkaz `run`.
+# Plán System/Plans/plan-brana-bezpecnost-6-submodulu.md (vault); svolení uživatele 2026-12-03 20:38.
+# Statická analýza (ruff S, PSScriptAnalyzer; shell/ se zatím nekontroluje) a CVE závislostí online (osv-scanner).
+[[check]]
+name = "bezpecnost"
+command = [".githooks/bezpecnost.py", "gate"]
+paths = ["panel/", "shell/", ".githooks/"]
