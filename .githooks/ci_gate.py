@@ -803,12 +803,14 @@ def read_last_checks(state, repo: str) -> dict[str, dict]:
 
 
 def read_last(state, repo: str) -> dict | None:
-    """Souhrn všech položek: passed = všechny, SHA, větev a čas z první položky, počty součtem;
-    `checks` nese položky pro výpis po jednotlivých kontrolách. None, když last.json nemá nic čitelného."""
+    """Souhrn všech položek: passed = všechny, SHA, větev a čas z nejnovější nepřeskočené položky (jsou-li všechny
+    přeskočené, z nejnovější; položka bez času je nejstarší), počty součtem; `checks` nese položky pro výpis po
+    jednotlivých kontrolách. None, když last.json nemá nic čitelného."""
     entries = read_last_checks(state, repo)
     if not entries:
         return None
-    first = next(iter(entries.values()))
+    vlastni = [e for e in entries.values() if not e.get("skipped")] or list(entries.values())
+    first = max(vlastni, key=lambda e: str(e.get("time") or ""))  # max bere při shodě první (pořadí souboru)
     counted = [e["counts"] for e in entries.values() if e.get("counts")]
     return {
         "sha": first["sha"], "branch": first.get("branch", ""), "time": first.get("time", ""),
@@ -1252,6 +1254,57 @@ def _locked(cmd: str, blocking: bool, fn) -> int:
         return fn()
 
 
+# Přepočet dashboardu po běhu brány (plan-brana-dashboard): jen spustí odpojený skript vaultu a nečeká na něj.
+PREPOCET = Path("System") / "Scripts" / "dashboard_prepocet.py"
+
+
+def _otisk_last(state) -> dict[str, tuple]:
+    """{cesta last.json: (mtime, {kontrola: (passed, counts)})} pro všechna repa ve `state`."""
+    out: dict[str, tuple] = {}
+    for p in sorted(Path(state).glob("*/last.json")):
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        out[str(p)] = (mtime, {k: (bool(e.get("passed")), _pocty(e.get("counts"))) for k, e in _read_entries(p).items()})
+    return out
+
+
+def _pocty(counts) -> tuple | None:
+    """Počty položky jako n-tice; poškozená hodnota (ne seznam) = None, hook kvůli ní nespadne."""
+    return tuple(counts) if isinstance(counts, (list, tuple)) else None
+
+
+def _nadrazene_repo(root) -> Path | None:
+    """Kořen nadřazeného repa (vault pro submodul), nebo None."""
+    r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-superproject-working-tree"],
+                       capture_output=True, text=True, check=False)
+    s = r.stdout.strip()
+    return Path(s) if r.returncode == 0 and s else None
+
+
+def _spust_prepocet(root, pred: dict, po: dict, env=None, popen=subprocess.Popen) -> None:
+    """Spustí `System/Scripts/dashboard_prepocet.py` (repa, nebo nadřazeného vaultu), jen když v běhu proběhla
+    kontrola (`pred != po` – jinak by zálohy výstupů obsidian-gitem a přepočet tvořily smyčku), jen na PC a ne
+    v testech (`CI_GATE_STATE_DIR`). `--vysledky-zmeneny`, změnil-li se výsledek některé kontroly. Selhání jen
+    varuje; verdikt brány se nemění."""
+    env = os.environ if env is None else env
+    if pred == po or env.get("CI_GATE_STATE_DIR") or not on_pc(env):
+        return
+    kde = Path(root)
+    if not (kde / PREPOCET).is_file():
+        kde = _nadrazene_repo(root)
+        if kde is None or not (kde / PREPOCET).is_file():
+            return
+    zmena = {k: v[1] for k, v in pred.items()} != {k: v[1] for k, v in po.items()}
+    args = [sys.executable, str(kde / PREPOCET)] + (["--vysledky-zmeneny"] if zmena else [])
+    try:
+        popen(args, cwd=str(kde), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              close_fds=True)
+    except OSError as exc:
+        print(f"ci-gate WARN: přepočet dashboardu nespuštěn ({exc.__class__.__name__})", file=sys.stderr)
+
+
 def main(argv=None) -> int:
     # Git hook nastavuje GIT_DIR na repo, ze kterého se push děje; testy s `git -C tmp` by pak psaly do tohoto repa.
     for key in [k for k in os.environ if k.startswith("GIT_")]:
@@ -1269,16 +1322,21 @@ def main(argv=None) -> int:
     root = Path(top.stdout.strip())
     if args.cmd == "status":
         return cmd_status(root)
+    pred = _otisk_last(state_dir())
     if args.cmd == "run":
         if args.all:
-            return _locked("run", True, lambda: run_all(root))
-        return _locked("run", True, lambda: run_working_tree(root))
-    if args.cmd == "prepush":
+            rc = _locked("run", True, lambda: run_all(root))
+        else:
+            rc = _locked("run", True, lambda: run_working_tree(root))
+    elif args.cmd == "prepush":
         lines = sys.stdin.read().splitlines()
         na_main = any(len(r.split()) == 4 and r.split()[2] == BLOCKING_REF for r in lines)
-        return _locked("prepush", na_main,
-                       lambda: prepush(lines, root, make_runner(root, sys.executable, out=sys.stderr), sys.stderr))
-    return 2
+        rc = _locked("prepush", na_main,
+                     lambda: prepush(lines, root, make_runner(root, sys.executable, out=sys.stderr), sys.stderr))
+    else:
+        return 2
+    _spust_prepocet(root, pred, _otisk_last(state_dir()))
+    return rc
 
 
 if __name__ == "__main__":
