@@ -18,16 +18,58 @@ TOOLS_PATH='^Projects/Games/tools/renpy/'
 TOOLS_MAX_KB=10240
 fail=0
 tmp=$(mktemp) || exit 1
-trap 'rm -f "$tmp" "$tmp.z" "$tmp.files" "$tmp.small"' EXIT
+prubeh_pid=""
+trap '[ -n "$prubeh_pid" ] && kill "$prubeh_pid" 2>/dev/null; rm -f "$tmp" "$tmp.z" "$tmp.files" "$tmp.small" "$tmp.smalln" "$tmp.velke" "$tmp.vyj" "$tmp.ls" "$tmp.sp" "$tmp.sz" "$tmp.mam" "$tmp.chci" "$tmp.krok"' EXIT
+# Signal (Ctrl+C, ukonceni obsidian-git) nikdy nepokracuje k "exit 0": hook skonci rc 1, uklid udela trap EXIT
+trap 'exit 1' INT TERM HUP
 
 block() { printf 'pre-commit BLOK: %s\n' "$1" >&2; cat "$tmp" >&2; fail=1; }
 
 # Nazvy souboru doslovne (NUL-oddelene), i s uvozovkami/diakritikou
 git diff --cached --name-only -z --diff-filter=ACMR > "$tmp.z"
 [ -s "$tmp.z" ] || exit 0
+# Nazev se znakem noveho radku by rozpadl seznam na vic radku a obesel kontroly: blokovat (nazev se nevypisuje)
+if [ "$(tr -cd '\000' < "$tmp.z" | wc -c)" -ne "$(tr '\000' '\n' < "$tmp.z" | wc -l)" ]; then
+  : > "$tmp"
+  block "soubor s novym radkem v nazvu (prejmenuj):"
+  echo "Commit zastaven. Oprav priciny vyse; --no-verify jen vedome." >&2
+  exit 1
+fi
 # Kod pluginu Obsidianu (minifikovany main.js, casto nad limitem) se nekontroluje: commituje ho i obsidian-git
 tr '\0' '\n' < "$tmp.z" | grep -v -E '^\.obsidian/plugins/[^/]+/main\.js$' > "$tmp.files"
 [ -s "$tmp.files" ] || exit 0
+
+# Prubeh: obsidian-git ukonci git po 120 s bez vystupu (pocita i stderr). U velkych commitu (od PRUBEH_OD
+# souboru) radek pred kazdym krokem; vzdy proces na pozadi, ktery kazdych PRUBEH_S sekund vypise cas a krok.
+# Na stderr jen cislo kroku, pocet souboru a cas – zadne nazvy ani obsah.
+PRUBEH_OD=100
+PRUBEH_S_VYCHOZI=20
+pocet=$(wc -l < "$tmp.files" | tr -d ' ')
+case "${CLAUDE_WS_PRUBEH_S:-}" in
+  '' | *[!0-9]*) prubeh_s=$PRUBEH_S_VYCHOZI ;;
+  *) prubeh_s=$CLAUDE_WS_PRUBEH_S; [ "$prubeh_s" -gt 0 ] 2>/dev/null || prubeh_s=$PRUBEH_S_VYCHOZI ;;
+esac
+krok() {
+  printf '%s\n' "$1" > "$tmp.krok"
+  [ "$pocet" -ge "$PRUBEH_OD" ] && printf 'pre-commit: krok %s/6 %s (%s souboru)\n' "$1" "$2" "$pocet" >&2
+  return 0
+}
+printf '0\n' > "$tmp.krok"
+hlavni=$$
+start=$(date +%s)
+(
+  spid=""
+  trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null; exit 0' INT TERM HUP
+  while :; do
+    sleep "$prubeh_s" &
+    spid=$!
+    wait "$spid"
+    kill -0 "$hlavni" 2>/dev/null || exit 0
+    s=$(( $(date +%s) - start ))
+    printf 'pre-commit: bezi %d:%02d (krok %s)\n' $((s / 60)) $((s % 60)) "$(cat "$tmp.krok" 2>/dev/null)" >&2
+  done
+) > /dev/null &
+prubeh_pid=$!
 
 # Submodul vaultu: predpona = cesta submodulu ve vaultu (napr. "Projects/Games/")
 prefix=""
@@ -43,39 +85,85 @@ grep_staged() {
   xargs -0 git --literal-pathspecs grep --cached -I -l -z "$@" -- < "$tmp.small" 2>/dev/null | tr '\0' '\n'
 }
 
+krok 1 "local-only cesty"
 # 1) Local-only cesty (pojistka i proti 'git add -f'); udrzuj v souladu s .gitignore
-FORBIDDEN='^(Projects|Archive)/(PA|Generic)/|^Personal/Generic/|^Worktree/|^Outputs/kontroly/|^Outputs/pc-uklid/|^Projects/PC-Maintenance/(temp/|.*LocaleMetaData/|.*\.jpg$)|^Projects/Linux/(chunks|downloads)/|(^|/)\.smart-env/|(^|/)\.miyo/|(^|/)\.claude/(settings\.local\.json$|worktrees/)|(^|/)CLAUDE\.local\.md$|(^|/)\.env(\.|$)|(^|/)\.credentials\.json$|(^|/)(credentials|token)\.json$|(^|/)client_secret[^/]*\.json$|(^|/)(id_rsa|id_ed25519|id_ecdsa|\.netrc|\.npmrc|\.pypirc)$|(^|/)[^/]*cookies[^/]*\.txt$|(^|/)morning_brief_[^/]*\.html$|\.(dmp|mdmp|evtx|etl|mta|pem|key|p12|pfx|kdbx)$'
+FORBIDDEN='^Projects/Videos/Katalog/obrazky/|^Projects/Videos/SadaSnimku/|^Inputs/|^Outputs/(web|web-texty|youtube-prepisy)/|^Outputs/ovladani/av-varovani\.json$|^(Projects|Archive)/(PA|Generic)/|^Personal/Generic/|^Worktree/|^Outputs/kontroly/|^Outputs/pc-uklid/|^Projects/PC-Maintenance/(temp/|.*LocaleMetaData/|.*\.jpg$)|^Projects/Linux/(chunks|downloads)/|^Projects/NAS/config/dashboard\.toml$|(^|/)\.smart-env/|(^|/)\.miyo/|(^|/)\.claude/(settings\.local\.json$|worktrees/)|(^|/)CLAUDE\.local\.md$|(^|/)\.env(\.|$)|(^|/)\.credentials\.json$|(^|/)(credentials|token)\.json$|(^|/)client_secret[^/]*\.json$|(^|/)(id_rsa|id_ed25519|id_ecdsa|\.netrc|\.npmrc|\.pypirc)$|(^|/)[^/]*cookies[^/]*\.txt$|(^|/)morning_brief_[^/]*\.html$|\.(dmp|mdmp|evtx|etl|mta|pem|key|p12|pfx|kdbx)$'
 sed "s|^|$prefix|" "$tmp.files" | grep -iE "$FORBIDDEN" > "$tmp"
 [ -s "$tmp" ] && block "soubory jen pro lokalni disk (git restore --staged <soubor>; na disku zustane):"
 
+krok 2 "velikost"
 # 2) Velikost souboru (velke soubory se dal neprohledavaji, jsou blokovane)
-: > "$tmp.small"
-while IFS= read -r f; do
-  sz=$(git cat-file -s ":$f" 2>/dev/null || echo 0)
-  if printf '%s\n' "$prefix$f" | grep -qE "$SIZE_EXEMPT"; then
-    :  # schvalena vyjimka: nekontroluje se ani velikost, ani obsah (binarka)
-  elif printf '%s\n' "$prefix$f" | grep -qE "$TOOLS_PATH" && [ "$sz" -le $((TOOLS_MAX_KB * 1024)) ]; then
-    printf '%s\0' "$f" >> "$tmp.small"  # nastroj Ren'Py do TOOLS_MAX_KB: velikost OK, obsah se kontroluje
-  elif [ "$sz" -gt $((MAX_KB * 1024)) ]; then
-    printf '%s (%s KB)\n' "$f" $((sz / 1024))
-  else
-    printf '%s\0' "$f" >> "$tmp.small"
-  fi
-done < "$tmp.files" > "$tmp"
-[ -s "$tmp" ] && block "soubory nad $MAX_KB KB (nechat lokalne, nebo vedome CLAUDE_WS_MAX_KB=...):"
+#    Davka: jeden git ls-files (blob kazde cesty z indexu) a jeden git cat-file --batch-check (velikosti).
+#    Navratove kody gitu se kontroluji zvlast (/bin/sh nema pipefail) a na konci kontrola totoznosti:
+#    kazda cesta z $tmp.files skonci prave v jedne skupine (male / velke / vyjimka), jinak BLOK.
+: > "$tmp.small"; : > "$tmp.smalln"; : > "$tmp.velke"; : > "$tmp.vyj"; : > "$tmp"
+davka_ok=1
+git ls-files -s -z > "$tmp.ls" 2>/dev/null || davka_ok=0
+if [ "$davka_ok" -eq 1 ]; then
+  # sha<TAB>cesta v poradi $tmp.files; cesta z indexu = vse za prvnim tabulatorem
+  tr '\0' '\n' < "$tmp.ls" | LC_ALL=C awk '
+    NR == FNR { poradi[++n] = $0; next }
+    { i = index($0, "\t"); if (i == 0) next
+      split(substr($0, 1, i - 1), a, " "); sha[substr($0, i + 1)] = a[2] }
+    END { for (k = 1; k <= n; k++) if (poradi[k] in sha) printf "%s\t%s\n", sha[poradi[k]], poradi[k] }
+  ' "$tmp.files" - > "$tmp.sp" || davka_ok=0
+fi
+if [ "$davka_ok" -eq 1 ]; then
+  cut -f1 "$tmp.sp" | git cat-file --batch-check='%(objectsize)' > "$tmp.sz" 2>/dev/null || davka_ok=0
+fi
+if [ "$davka_ok" -eq 1 ] && [ "$(wc -l < "$tmp.sz")" -ne "$(wc -l < "$tmp.sp")" ]; then
+  davka_ok=0
+fi
+if [ "$davka_ok" -eq 1 ]; then
+  paste "$tmp.sz" "$tmp.sp" | PRE="$prefix" EXEMPT="$SIZE_EXEMPT" TOOLS="$TOOLS_PATH" \
+    MAXB=$((MAX_KB * 1024)) TOOLSB=$((TOOLS_MAX_KB * 1024)) \
+    SMALLN="$tmp.smalln" VELKE="$tmp.velke" VYJ="$tmp.vyj" LC_ALL=C awk '
+    { i = index($0, "\t"); sz = substr($0, 1, i - 1); zbytek = substr($0, i + 1)
+      j = index(zbytek, "\t"); p = substr(zbytek, j + 1)
+      if (sz !~ /^[0-9]+$/) sz = 0  # missing = 0, jako drive "|| echo 0"
+      sz = sz + 0; cela = ENVIRON["PRE"] p
+      if (cela ~ ENVIRON["EXEMPT"]) {
+        printf "%s\n", p > ENVIRON["VYJ"]  # schvalena vyjimka: nekontroluje se ani velikost, ani obsah (binarka)
+      } else if (cela ~ ENVIRON["TOOLS"] && sz <= ENVIRON["TOOLSB"] + 0) {
+        printf "%s\n", p > ENVIRON["SMALLN"]  # nastroj Ren'"'"'Py do TOOLS_MAX_KB: velikost OK, obsah se kontroluje
+      } else if (sz > ENVIRON["MAXB"] + 0) {
+        printf "%s (%d KB)\n", p, int(sz / 1024)
+        printf "%s\n", p > ENVIRON["VELKE"]
+      } else {
+        printf "%s\n", p > ENVIRON["SMALLN"]
+      }
+    }' > "$tmp" || davka_ok=0
+fi
+if [ "$davka_ok" -eq 1 ]; then
+  cat "$tmp.smalln" "$tmp.velke" "$tmp.vyj" | LC_ALL=C sort > "$tmp.mam"
+  LC_ALL=C sort "$tmp.files" > "$tmp.chci"
+  cmp -s "$tmp.mam" "$tmp.chci" || davka_ok=0
+fi
+if [ "$davka_ok" -eq 1 ]; then
+  tr '\n' '\0' < "$tmp.smalln" > "$tmp.small"
+  [ -s "$tmp" ] && block "soubory nad $MAX_KB KB (nechat lokalne, nebo vedome CLAUDE_WS_MAX_KB=...):"
+else
+  : > "$tmp"
+  block "kontrolu velikosti se nepodarilo provest (git ls-files / cat-file):"
+  # bez overenych velikosti se obsah neprohledava jako "maly"; commit je stejne zastaveny
+  : > "$tmp.small"
+fi
 
+krok 3 "tajemstvi"
 # 3) Tajemstvi: API klice, tokeny, privatni klice, hesla v URL, session cookies
 SECRETS='-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-(proj-)?[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{30,}|[Bb]earer [A-Za-z0-9._~+/-]{20,}|[a-z][a-z0-9+.-]{0,15}://[^/:@ ]{1,64}:[^/@ ]{3,64}@|discord(app)?\.com/api/webhooks/[0-9]+/|hf_[A-Za-z0-9]{30,}'
 COOKIES='(sessionid|csrftoken)["'"'"' =:]+[A-Za-z0-9]{16,}'
 { grep_staged -E -e "$SECRETS"; grep_staged -i -E -e "$COOKIES"; } | sort -u > "$tmp"
 [ -s "$tmp" ] && block "vypada to na tajemstvi / token (soubor):"
 
+krok 4 "klice pluginu"
 # 4) Klice v nastaveni pluginu Obsidianu (Copilot, Smart Connections…): neprazdne "...apiKey"/"...Token"
 grep -E '^\.obsidian/plugins/[^/]+/data\.json$' "$tmp.files" | while IFS= read -r f; do
   git show ":$f" 2>/dev/null | grep -q -E '"[A-Za-z]*([Aa]pi[Kk]ey|[Tt]oken)" *: *"[^"]+"' && printf '%s\n' "$f"
 done > "$tmp"
 [ -s "$tmp" ] && block "API klic / token v nastaveni pluginu (smaz hodnotu, nebo soubor nech jen lokalne):"
 
+krok 5 "git-crypt (atributy)"
 # 5) Sifrovani git-crypt (atribut filter=git-crypt v .gitattributes): staged verze musi byt sifra (hlavicka
 #    \0GITCRYPT\0), jinak by se do gitu dostal prosty text (ztraceny filtr, klon bez git-crypt). Obsah se nevypisuje.
 #    Atributy z indexu (--cached), ne z pracovniho stromu: radek smazany jen na disku kontrolu neobejde.
@@ -85,6 +173,7 @@ tr '\n' '\0' < "$tmp.files" | git check-attr --cached -z --stdin filter 2>/dev/n
   done > "$tmp"
 [ -s "$tmp" ] && block "soubor ma byt zasifrovany (git-crypt), staged verze je prosty text (git-crypt unlock, pak git-crypt status -f):"
 
+krok 6 "git-crypt (HEAD)"
 # 5b) Co je v HEAD sifra (hlavicka \0GITCRYPT\0), musi zustat sifrou i v indexu – nezavisle na atributech
 #     (smazany nebo zmeneny radek .gitattributes, pozdejsi -filter, vnoreny .gitattributes, .git/info/attributes).
 #     Kandidati jednim git grep nad HEAD verzemi souboru v commitu, pak presne podle hlavicky. Obsah se nevypisuje.
